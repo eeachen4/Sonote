@@ -18,9 +18,11 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-transformers.git", .upToNextMajor(from: "1.4.0"))
     ],
     targets: [
+        .target(name: "SonoteAudioSupport"),
         .target(
             name: "SonoteCore",
             dependencies: [
+                "SonoteAudioSupport",
                 .product(name: "MLXAudioCore", package: "mlx-audio-swift"),
                 .product(name: "MLXAudioCodecs", package: "mlx-audio-swift"),
                 .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
@@ -48,6 +50,7 @@ let package = Package(
             name: "SonoteTests",
             dependencies: [
                 "SonoteCore",
+                "SonoteAudioSupport",
                 .product(name: "MLXAudioVAD", package: "mlx-audio-swift")
             ],
             path: "Tests/SonoteTests",

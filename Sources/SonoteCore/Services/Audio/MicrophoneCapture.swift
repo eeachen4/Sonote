@@ -1,5 +1,7 @@
 import Foundation
 import AVFoundation
+import SonoteAudioSupport
+import Synchronization
 
 public enum MicrophoneCaptureError: LocalizedError {
     case permissionDenied
@@ -17,9 +19,11 @@ public enum MicrophoneCaptureError: LocalizedError {
 
 public final class MicrophoneCapture: @unchecked Sendable {
     private let controlQueue = DispatchQueue(label: "com.sonote.mic-capture.control")
-    private var engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
+    private var tapInstalled = false
+    private var generation = 0
     private var isRunning = false
-    private var isPaused = false
+    private let isPaused = Atomic(false)
     private var configChangeObserver: NSObjectProtocol?
     private var pendingReconnectWork: DispatchWorkItem?
 
@@ -52,71 +56,92 @@ public final class MicrophoneCapture: @unchecked Sendable {
     }
 
     public func setPaused(_ paused: Bool) {
-        controlQueue.async { [weak self] in
-            self?.isPaused = paused
-        }
+        isPaused.store(paused, ordering: .relaxed)
     }
 
     public func start() async throws {
-        let alreadyRunning = controlQueue.sync { isRunning }
-        guard !alreadyRunning else { return }
+        let request = controlQueue.sync { (generation: generation, isRunning: isRunning) }
+        guard !request.isRunning else { return }
+        guard await Self.requestPermission() else { throw MicrophoneCaptureError.permissionDenied }
 
-        let granted = await Self.requestPermission()
-        guard granted else {
-            throw MicrophoneCaptureError.permissionDenied
-        }
-
-        try controlQueue.sync {
-            guard !isRunning else { return }
-            try installTapAndStartLocked(preservePausedState: false)
-            isRunning = true
-            observeConfigurationChangesLocked()
+        for attempt in 0...1 {
+            do {
+                try controlQueue.sync {
+                    guard generation == request.generation else { throw CancellationError() }
+                    guard !isRunning else { return }
+                    isPaused.store(false, ordering: .relaxed)
+                    do {
+                        try installTapAndStartLocked()
+                    } catch {
+                        releaseEngineLocked()
+                        throw error
+                    }
+                    isRunning = true
+                }
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                guard attempt == 0 else { throw error }
+                // Bluetooth may still be negotiating the hands-free profile.
+                try await Task.sleep(nanoseconds: 650_000_000)
+            }
         }
     }
 
     public func stop() {
         controlQueue.sync {
+            generation &+= 1
             isRunning = false
             pendingReconnectWork?.cancel()
             pendingReconnectWork = nil
-            removeConfigurationObserverLocked()
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            releaseEngineLocked()
         }
     }
 
-    private func installTapAndStartLocked(preservePausedState: Bool) throws {
-        engine.inputNode.removeTap(onBus: 0)
+    private func releaseEngineLocked() {
+        removeConfigurationObserverLocked()
+        guard let engine else { return }
         engine.stop()
-        engine.reset()
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        self.engine = nil
+    }
+
+    private func installTapAndStartLocked() throws {
+        releaseEngineLocked()
+        // A reused input node can retain the previous route's client sample rate.
+        let engine = AVAudioEngine()
+        self.engine = engine
+        defer { observeConfigurationChangesLocked(for: engine) }
 
         let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
+        let hardwareFormat = inputNode.inputFormat(forBus: 0)
+        guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
             throw MicrophoneCaptureError.invalidInputFormat
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
-            guard let self, !self.isPaused else { return }
+        tapInstalled = SonoteInstallMicrophoneTap(inputNode) { [weak self] buffer, _ in
+            guard let self, !self.isPaused.load(ordering: .relaxed) else { return }
             let rms = WAVEncoder.computeRMS(buffer: buffer)
             self.onAudioBuffer?(buffer, rms)
         }
-
-        engine.prepare()
+        guard tapInstalled else { throw MicrophoneCaptureError.invalidInputFormat }
         try engine.start()
-        if !preservePausedState {
-            isPaused = false
-        }
     }
 
-    private func observeConfigurationChangesLocked() {
-        removeConfigurationObserverLocked()
+    private func observeConfigurationChangesLocked(for engine: AVAudioEngine) {
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
-        ) { [weak self] _ in
-            self?.scheduleReconnect()
+        ) { [weak self, weak engine] _ in
+            self?.controlQueue.async { [weak self, weak engine] in
+                guard let self, let engine, self.engine === engine, self.isRunning else { return }
+                self.scheduleReconnect(after: 0.3, retry: true)
+            }
         }
     }
 
@@ -127,27 +152,22 @@ public final class MicrophoneCapture: @unchecked Sendable {
         }
     }
 
-    private func scheduleReconnect() {
-        controlQueue.async { [weak self] in
+    private func scheduleReconnect(after delay: TimeInterval, retry: Bool) {
+        pendingReconnectWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             guard let self, self.isRunning else { return }
-            self.pendingReconnectWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.isRunning else { return }
-                do {
-                    try self.installTapAndStartLocked(preservePausedState: true)
-                    self.onRouteChanged?("麦克风输入设备已切换，采集已自动重连")
-                } catch {
-                    // Retry once after Bluetooth HFP/A2DP profile handoff settles
-                    self.controlQueue.asyncAfter(deadline: .now() + 0.65) { [weak self] in
-                        guard let self, self.isRunning else { return }
-                        if (try? self.installTapAndStartLocked(preservePausedState: true)) != nil {
-                            self.onRouteChanged?("麦克风输入设备已切换，采集已自动重连")
-                        }
-                    }
+            do {
+                try self.installTapAndStartLocked()
+                self.onRouteChanged?(SonoteLocale.t("麦克风已重新连接", "Microphone reconnected"))
+            } catch {
+                if retry {
+                    self.scheduleReconnect(after: 0.65, retry: false)
+                } else {
+                    self.onRouteChanged?(SonoteLocale.t("麦克风重连失败，请检查输入设备", "Microphone reconnection failed. Check your input device."))
                 }
             }
-            self.pendingReconnectWork = work
-            self.controlQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
         }
+        pendingReconnectWork = work
+        controlQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 }

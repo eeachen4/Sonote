@@ -107,6 +107,7 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
 
     private let backupQueue = DispatchQueue(label: "com.sonote.audio-backup")
     private var backupAudioFile: AVAudioFile?
+    private var systemBackup: SystemAudioBackupWriter?
     private var backupFilePath: String?
     private var flushTimer: DispatchSourceTimer?
 
@@ -118,22 +119,26 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
 
     public func start(
         mode: AudioCaptureMode,
-        saveBackupTo backupURL: URL?
+        saveBackupTo backupURL: URL?,
+        startedAt: Date = Date()
     ) async -> AudioCaptureStartReport {
         var warnings: [String] = []
         var systemActive = false
         var micActive = false
 
-        setupBackupFile(at: backupURL)
+        setupBackupFile(at: backupURL, mode: mode, startedAt: startedAt)
 
         if mode.capturesSystem {
-            systemCapture.onAudioBuffer = { [weak self] buffer, level in
+            systemCapture.onTimedAudioBuffer = { [weak self] buffer, level, capturedAt in
                 self?.onSystemBuffer?(buffer, level)
-                guard let self, let copied = Self.copyPCMBuffer(buffer) else { return }
+                guard let self, backupURL != nil, let copied = Self.copyPCMBuffer(buffer) else { return }
                 self.backupQueue.async { [weak self] in
                     guard let self, self.backupAudioFile != nil else { return }
-                    let mono = WAVEncoder.extractMono16kSamples(from: copied)
-                    self.mixer.pushSystem(mono)
+                    if self.systemBackup != nil {
+                        self.withSystemBackup { try $0.append(copied, capturedAt: capturedAt) }
+                    } else {
+                        self.mixer.pushSystem(WAVEncoder.extractMono16kSamples(from: copied))
+                    }
                 }
             }
             systemCapture.onRouteChanged = { [weak self] notice in
@@ -144,6 +149,7 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
                 systemActive = true
             } catch {
                 warnings.append("系统声音采集启动失败：\(error.localizedDescription)")
+                backupQueue.sync { systemBackup = nil }
             }
         }
 
@@ -168,7 +174,15 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
             }
         }
 
-        mixer.configure(systemActive: systemActive, micActive: micActive)
+        backupQueue.sync {
+            mixer.configure(systemActive: systemActive, micActive: micActive)
+            if systemActive && micActive {
+                // The tap may already have captured audio while mic permission was pending.
+                // Continue the same file with the mixer once both sources are available.
+                withSystemBackup { try $0.padSilence(through: Date()) }
+                systemBackup = nil
+            }
+        }
         if backupURL != nil && (systemActive || micActive) {
             startBackupFlushTimer()
         }
@@ -181,17 +195,25 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
         )
     }
 
-    public func setPaused(_ paused: Bool) {
+    public func setPaused(_ paused: Bool, at date: Date = Date()) {
+        backupQueue.async {
+            self.withSystemBackup { try $0.setPaused(paused, at: date) }
+        }
         systemCapture.setPaused(paused)
         micCapture.setPaused(paused)
     }
 
-    public func stop() {
+    public func stop(at date: Date = Date()) {
+        // Freeze at the stop action before HAL teardown can deliver more callbacks.
+        backupQueue.async {
+            self.withSystemBackup { try $0.setPaused(true, at: date) }
+        }
         systemCapture.stop()
         micCapture.stop()
         backupQueue.sync {
             flushTimer?.cancel()
             flushTimer = nil
+            systemBackup = nil
             let leftover = mixer.drainMixed(flushAll: true)
             if !leftover.isEmpty {
                 writeSamplesLocked(leftover)
@@ -200,10 +222,11 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
         }
     }
 
-    private func setupBackupFile(at url: URL?) {
+    private func setupBackupFile(at url: URL?, mode: AudioCaptureMode, startedAt: Date) {
         backupQueue.sync {
             flushTimer?.cancel()
             flushTimer = nil
+            systemBackup = nil
             backupAudioFile = nil
             backupFilePath = nil
             guard let url else { return }
@@ -220,7 +243,22 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
             if let file = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false) {
                 backupAudioFile = file
                 backupFilePath = url.path
+                if mode.capturesSystem {
+                    systemBackup = SystemAudioBackupWriter(file: file, startedAt: startedAt)
+                }
             }
+        }
+    }
+
+    private func withSystemBackup(_ operation: (SystemAudioBackupWriter) throws -> Void) {
+        guard let systemBackup else { return }
+        do {
+            try operation(systemBackup)
+        } catch {
+            self.systemBackup = nil
+            backupAudioFile = nil
+            let message = SonoteLocale.t("系统声音录音文件写入失败", "Could not write system audio recording")
+            onDeviceRouteChanged?("\(message) (\(error.localizedDescription))")
         }
     }
 
@@ -231,6 +269,11 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
             timer.schedule(deadline: .now() + 0.15, repeating: 0.15)
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
+                if self.systemBackup != nil {
+                    // Leave room for in-flight audio before committing an idle interval to disk.
+                    self.withSystemBackup { try $0.padSilence(through: Date(timeIntervalSinceNow: -1)) }
+                    return
+                }
                 let mixed = self.mixer.drainMixed(flushAll: false)
                 if !mixed.isEmpty {
                     self.writeSamplesLocked(mixed)

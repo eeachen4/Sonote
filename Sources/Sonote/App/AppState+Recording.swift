@@ -78,7 +78,7 @@ extension AppState {
         }
 
         let backupURL = settings.saveAudioBackup ? store.audioBackupURL(for: session.id) : nil
-        let report = await audioManager.start(mode: settings.audioCaptureMode, saveBackupTo: backupURL)
+        let report = await audioManager.start(mode: settings.audioCaptureMode, saveBackupTo: backupURL, startedAt: now)
         systemAudioActive = report.systemAudioActive
         micAudioActive = report.microphoneActive
         runtimeWarnings.append(contentsOf: report.warnings)
@@ -148,13 +148,14 @@ extension AppState {
     public func togglePauseRecording() {
         guard let activeID = activeRecordingMeetingID else { return }
         isPaused.toggle()
-        audioManager.setPaused(isPaused)
+        let now = Date()
+        audioManager.setPaused(isPaused, at: now)
         if isPaused {
-            recordingClock.pause()
+            recordingClock.pause(at: now)
             audioMeters.reset()
             updateMeeting(id: activeID) { $0.status = .paused }
         } else {
-            recordingClock.resume()
+            recordingClock.resume(at: now)
             updateMeeting(id: activeID) { $0.status = .recording }
         }
     }
@@ -162,6 +163,8 @@ extension AppState {
     public func stopRecordingAndFinalize(generateFinalSummary: Bool = true) async {
         guard let activeID = activeRecordingMeetingID else { return }
 
+        let stoppedAt = Date()
+        recordingClock.pause(at: stoppedAt)
         stopTimers()
         activeSubtitleTranslationTask?.cancel()
         activeSubtitleTranslationTask = nil
@@ -176,12 +179,12 @@ extension AppState {
         setSubtitleBarVisible(false)
         liveSubtitleTranslation = ""
 
-        audioManager.stop()
+        audioManager.stop(at: stoppedAt)
         refreshAudioStorageStats()
         await transcriptionCoordinator.stop()
 
         // Compute exact pause-adjusted elapsed duration before resetting the clock
-        let exactElapsed = max(recordingClock.elapsed(), activeRecordingMeeting?.duration ?? 0)
+        let exactElapsed = max(recordingClock.elapsed(at: stoppedAt), activeRecordingMeeting?.duration ?? 0)
         recordingClock.reset()
 
         // Commit any leftover volatile text if substantial
@@ -212,7 +215,7 @@ extension AppState {
 
         updateMeeting(id: activeID) { m in
             m.duration = exactElapsed
-            m.endedAt = Date()
+            m.endedAt = stoppedAt
             m.status = shouldSummarize ? .summarizing : .completed
         }
 

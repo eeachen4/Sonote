@@ -36,15 +36,15 @@ public final class SystemAudioTapCapture: @unchecked Sendable {
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
-    private var tapFormat: AVAudioFormat?
+    private var formatListener: AudioObjectPropertyListenerBlock?
     private var isRunning = false
     private var isPaused = false
     private var routeListenerRegistered = false
     private var routeListenerBlock: AudioObjectPropertyListenerBlock?
     private var pendingReconnectWork: DispatchWorkItem?
-    private var currentOutputUID: String?
 
     public var onAudioBuffer: ((AVAudioPCMBuffer, Float) -> Void)?
+    var onTimedAudioBuffer: ((AVAudioPCMBuffer, Float, Date) -> Void)?
     public var onRouteChanged: ((String) -> Void)?
 
     public init() {}
@@ -98,52 +98,17 @@ public final class SystemAudioTapCapture: @unchecked Sendable {
         }
         self.tapID = createdTapID
 
-        // Read tap stream description (ASBD)
-        var asbd = AudioStreamBasicDescription()
-        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        var formatAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioTapPropertyFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let fmtStatus = AudioObjectGetPropertyData(createdTapID, &formatAddress, 0, nil, &asbdSize, &asbd)
-        guard fmtStatus == noErr else {
+        let avFormat: AVAudioFormat
+        do {
+            avFormat = try Self.readTapFormat(createdTapID)
+        } catch {
             cleanupLocked()
-            throw SystemAudioTapError.failedToReadTapFormat(fmtStatus)
+            throw error
         }
 
-        guard let avFormat = AVAudioFormat(streamDescription: &asbd) else {
-            cleanupLocked()
-            throw SystemAudioTapError.invalidAudioFormat
-        }
-        self.tapFormat = avFormat
-
-        // Create a private Aggregate Device backed by the Process Tap
-        let aggregateUID = "com.sonote.aggregate.\(UUID().uuidString)"
-        var aggregateDesc: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "Sonote System Tap Aggregate",
-            kAudioAggregateDeviceUIDKey: aggregateUID,
-            kAudioAggregateDeviceIsPrivateKey: true,
-            kAudioAggregateDeviceIsStackedKey: false,
-            kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceTapListKey: [
-                [
-                    kAudioSubTapUIDKey: tapDescription.uuid.uuidString,
-                    kAudioSubTapDriftCompensationKey: true
-                ]
-            ]
-        ]
-
-        let defaultOutputUID = Self.defaultOutputDeviceUID()
-        self.currentOutputUID = defaultOutputUID
-        if let defaultOutputUID {
-            aggregateDesc[kAudioAggregateDeviceMainSubDeviceKey] = defaultOutputUID
-            aggregateDesc[kAudioAggregateDeviceClockDeviceKey] = defaultOutputUID
-            aggregateDesc[kAudioAggregateDeviceSubDeviceListKey] = [
-                [kAudioSubDeviceUIDKey: defaultOutputUID]
-            ]
-        }
-
+        // Only the process tap belongs in the aggregate. Adding a duplex output
+        // device also exposes its microphone to the input IOProc.
+        let aggregateDesc = Self.aggregateDescription(tapUUID: tapDescription.uuid)
         var createdAggregateID: AudioObjectID = kAudioObjectUnknown
         let aggStatus = AudioHardwareCreateAggregateDevice(aggregateDesc as CFDictionary, &createdAggregateID)
         guard aggStatus == noErr, createdAggregateID != kAudioObjectUnknown else {
@@ -154,11 +119,22 @@ public final class SystemAudioTapCapture: @unchecked Sendable {
 
         // Attach IOProc block
         var createdIOProcID: AudioDeviceIOProcID?
-        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&createdIOProcID, createdAggregateID, queue) { [weak self] _, inInputData, _, _, _ in
-            guard let self, !self.isPaused, let format = self.tapFormat else { return }
-            guard let pcmBuffer = Self.makePCMBuffer(from: inInputData, format: format) else { return }
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&createdIOProcID, createdAggregateID, queue) { [weak self] _, inInputData, inputTime, _, _ in
+            guard let self, !self.isPaused else { return }
+            guard let pcmBuffer = Self.makePCMBuffer(from: inInputData, format: avFormat) else { return }
             let rms = WAVEncoder.computeRMS(buffer: pcmBuffer)
             self.onAudioBuffer?(pcmBuffer, rms)
+            if let onTimedAudioBuffer = self.onTimedAudioBuffer {
+                let timestamp = inputTime.pointee
+                let age: TimeInterval
+                if timestamp.mFlags.contains(.hostTimeValid) {
+                    age = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+                        - AVAudioTime.seconds(forHostTime: timestamp.mHostTime)
+                } else {
+                    age = Double(pcmBuffer.frameLength) / pcmBuffer.format.sampleRate
+                }
+                onTimedAudioBuffer(pcmBuffer, rms, Date().addingTimeInterval(-age))
+            }
         }
         guard ioStatus == noErr, let validIOProc = createdIOProcID else {
             cleanupLocked()
@@ -172,8 +148,54 @@ public final class SystemAudioTapCapture: @unchecked Sendable {
             throw SystemAudioTapError.failedToStartDevice(startStatus)
         }
 
+        observeTapFormatLocked(createdTapID, format: avFormat)
         if !preservePausedState {
             queue.sync { self.isPaused = false }
+        }
+    }
+
+    package static func aggregateDescription(tapUUID: UUID) -> [String: Any] {
+        [
+            kAudioAggregateDeviceNameKey: "Sonote System Tap Aggregate",
+            kAudioAggregateDeviceUIDKey: "com.sonote.aggregate.\(UUID().uuidString)",
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: false,
+            kAudioAggregateDeviceTapListKey: [
+                [kAudioSubTapUIDKey: tapUUID.uuidString, kAudioSubTapDriftCompensationKey: true]
+            ]
+        ]
+    }
+
+    private static var tapFormatAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func readTapFormat(_ id: AudioObjectID) throws -> AVAudioFormat {
+        var asbd = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout.size(ofValue: asbd))
+        var address = tapFormatAddress
+        let status = AudioObjectGetPropertyData(id, &address, 0, nil, &size, &asbd)
+        guard status == noErr else { throw SystemAudioTapError.failedToReadTapFormat(status) }
+        guard asbd.mSampleRate > 0, asbd.mChannelsPerFrame > 0,
+              let format = AVAudioFormat(streamDescription: &asbd),
+              format.commonFormat == .pcmFormatFloat32 || format.commonFormat == .pcmFormatInt16 else {
+            throw SystemAudioTapError.invalidAudioFormat
+        }
+        return format
+    }
+
+    private func observeTapFormatLocked(_ id: AudioObjectID, format: AVAudioFormat) {
+        // A headset can switch profiles without changing the default output device.
+        var address = Self.tapFormatAddress
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.isRunning, self.tapID == id,
+                  (try? Self.readTapFormat(id)) != format else { return }
+            self.scheduleTapReconnect()
+        }
+        if AudioObjectAddPropertyListenerBlock(id, &address, controlQueue, block) == noErr {
+            formatListener = block
         }
     }
 
@@ -216,33 +238,33 @@ public final class SystemAudioTapCapture: @unchecked Sendable {
         routeListenerRegistered = false
     }
 
-    private func scheduleTapReconnect() {
+    private func scheduleTapReconnect(after delay: TimeInterval = 0.35, retry: Bool = true) {
         guard isRunning else { return }
         pendingReconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isRunning else { return }
-            let newUID = Self.defaultOutputDeviceUID()
-            guard newUID != self.currentOutputUID else { return }
             self.cleanupLocked()
             do {
                 try self.startTapLocked(preservePausedState: true)
-                self.onRouteChanged?("系统输出设备已切换，系统音频采集已自动重连")
+                self.onRouteChanged?(SonoteLocale.t("系统声音采集已重新连接", "System audio capture reconnected"))
             } catch {
-                // Retry once after 0.6s in case Bluetooth headset is still negotiating profile
-                self.controlQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    guard let self, self.isRunning else { return }
-                    self.cleanupLocked()
-                    if (try? self.startTapLocked(preservePausedState: true)) != nil {
-                        self.onRouteChanged?("系统输出设备已切换，系统音频采集已自动重连")
-                    }
+                if retry {
+                    self.scheduleTapReconnect(after: 0.6, retry: false)
+                } else {
+                    self.onRouteChanged?(SonoteLocale.t("系统声音重连失败，请检查输出设备", "System audio reconnection failed. Check your output device."))
                 }
             }
         }
         pendingReconnectWork = work
-        controlQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
+        controlQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func cleanupLocked() {
+        if let formatListener {
+            var address = Self.tapFormatAddress
+            AudioObjectRemovePropertyListenerBlock(tapID, &address, controlQueue, formatListener)
+            self.formatListener = nil
+        }
         if aggregateDeviceID != kAudioObjectUnknown {
             if let proc = ioProcID {
                 AudioDeviceStop(aggregateDeviceID, proc)
@@ -256,65 +278,53 @@ public final class SystemAudioTapCapture: @unchecked Sendable {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = kAudioObjectUnknown
         }
-        tapFormat = nil
     }
 
-    private static func makePCMBuffer(
+    package static func makePCMBuffer(
         from inputListPtr: UnsafePointer<AudioBufferList>,
         format: AVAudioFormat
     ) -> AVAudioPCMBuffer? {
-        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputListPtr))
-        guard let firstBuf = abl.first, firstBuf.mDataByteSize > 0 else { return nil }
-
-        let bytesPerFrame = max(1, Int(format.streamDescription.pointee.mBytesPerFrame))
-        let frameCount = AVAudioFrameCount(Int(firstBuf.mDataByteSize) / bytesPerFrame)
-        guard frameCount > 0 else { return nil }
-
-        // Convert to standard non-interleaved Float32 format so AVAudioConverter / SpeechAnalyzer always accept it cleanly
-        guard let floatFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: format.sampleRate,
-            channels: format.channelCount,
-            interleaved: false
-        ), let outBuffer = AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: frameCount) else {
-            return nil
-        }
-        outBuffer.frameLength = frameCount
-
-        let isFloat = (format.streamDescription.pointee.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-        let isNonInterleaved = (format.streamDescription.pointee.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputListPtr))
         let channels = Int(format.channelCount)
-        let frames = Int(frameCount)
+        let channelsPerBuffer = format.isInterleaved ? channels : 1
+        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        // Reject stale layouts during a route change before accessing any samples.
+        guard channels > 0, bytesPerFrame > 0,
+              buffers.count == (format.isInterleaved ? 1 : channels),
+              let first = buffers.first, first.mDataByteSize > 0,
+              Int(first.mDataByteSize).isMultiple(of: bytesPerFrame),
+              buffers.allSatisfy({ $0.mNumberChannels == channelsPerBuffer &&
+                  $0.mDataByteSize == first.mDataByteSize && $0.mData != nil }) else { return nil }
 
-        guard let dstChannels = outBuffer.floatChannelData else { return nil }
+        let frames = Int(first.mDataByteSize) / bytesPerFrame
+        guard let floatFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                              sampleRate: format.sampleRate,
+                                              channels: format.channelCount, interleaved: false),
+              let output = AVAudioPCMBuffer(pcmFormat: floatFormat, frameCapacity: AVAudioFrameCount(frames)),
+              let destination = output.floatChannelData else { return nil }
+        output.frameLength = AVAudioFrameCount(frames)
 
-        if isFloat {
-            if isNonInterleaved {
-                for ch in 0..<min(channels, abl.count) {
-                    guard let src = abl[ch].mData?.assumingMemoryBound(to: Float.self) else { continue }
-                    dstChannels[ch].update(from: src, count: frames)
+        for ch in 0..<channels {
+            let buffer = buffers[format.isInterleaved ? 0 : ch]
+            let offset = format.isInterleaved ? ch : 0
+            switch format.commonFormat {
+            case .pcmFormatFloat32:
+                let src = buffer.mData!.assumingMemoryBound(to: Float.self) + offset
+                if channelsPerBuffer == 1 {
+                    destination[ch].update(from: src, count: frames)
+                } else {
+                    for f in 0..<frames { destination[ch][f] = src[f * channelsPerBuffer] }
                 }
-            } else if let src = firstBuf.mData?.assumingMemoryBound(to: Float.self) {
+            case .pcmFormatInt16:
+                let src = buffer.mData!.assumingMemoryBound(to: Int16.self) + offset
                 for f in 0..<frames {
-                    for ch in 0..<channels {
-                        dstChannels[ch][f] = src[f * channels + ch]
-                    }
+                    destination[ch][f] = Float(src[f * channelsPerBuffer]) / 32768
                 }
-            }
-            return outBuffer
-        } else {
-            // Fallback for Int16 PCM streams
-            if !isNonInterleaved, let src = firstBuf.mData?.assumingMemoryBound(to: Int16.self) {
-                let scale = 1.0 / Float(Int16.max)
-                for f in 0..<frames {
-                    for ch in 0..<channels {
-                        dstChannels[ch][f] = Float(src[f * channels + ch]) * scale
-                    }
-                }
-                return outBuffer
+            default:
+                return nil
             }
         }
-        return nil
+        return output
     }
 
     private static func translatePIDToAudioObjectID(_ pid: pid_t) -> AudioObjectID? {
@@ -340,42 +350,4 @@ public final class SystemAudioTapCapture: @unchecked Sendable {
         return nil
     }
 
-    private static func defaultOutputDeviceUID() -> String? {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &size,
-            &deviceID
-        ) == noErr, deviceID != kAudioObjectUnknown else {
-            return nil
-        }
-
-        var uidRef: Unmanaged<CFString>?
-        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        var uidAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(
-            deviceID,
-            &uidAddress,
-            0,
-            nil,
-            &uidSize,
-            &uidRef
-        ) == noErr, let cfStr = uidRef?.takeRetainedValue() else {
-            return nil
-        }
-        return cfStr as String
-    }
 }

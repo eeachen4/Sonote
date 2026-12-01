@@ -1,7 +1,9 @@
 import XCTest
 import Speech
 import AVFoundation
+import CoreAudio
 import MLXAudioVAD
+import SonoteAudioSupport
 import SonoteCore
 
 final class SonoteTests: XCTestCase {
@@ -288,6 +290,126 @@ final class SonoteTests: XCTestCase {
         // Unclosed streaming bold must not drop text
         let streaming = MarkdownParser.parseInline("**正在流式生成中")
         XCTAssertEqual(streaming, [MarkdownInlineSpan(text: "**正在流式生成中", style: [])])
+    }
+
+    func testMicrophoneTapUsesCurrentFormatAndSurvivesAVFAudioException() throws {
+        for rate in [16_000.0, 48_000.0] {
+            let engine = AVAudioEngine()
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 2048)
+            let input = engine.inputNode
+            XCTAssertTrue(input.setManualRenderingInputPCMFormat(format) { _ in nil })
+            engine.connect(input, to: engine.mainMixerNode, format: format)
+            XCTAssertTrue(SonoteInstallMicrophoneTap(input) { _, _ in })
+            // This raises inside AVFAudio on macOS 15/26. The process must survive.
+            XCTAssertFalse(SonoteInstallMicrophoneTap(input) { _, _ in })
+            input.removeTap(onBus: 0)
+        }
+    }
+
+    func testSystemAudioAggregateHasOnlyProcessTapInput() throws {
+        let uuid = UUID()
+        let description = SystemAudioTapCapture.aggregateDescription(tapUUID: uuid)
+        let taps = try XCTUnwrap(description[kAudioAggregateDeviceTapListKey] as? [[String: Any]])
+        XCTAssertEqual(taps.compactMap { $0[kAudioSubTapUIDKey] as? String }, [uuid.uuidString])
+        XCTAssertNil(description[kAudioAggregateDeviceSubDeviceListKey])
+        XCTAssertNil(description[kAudioAggregateDeviceMainSubDeviceKey])
+        XCTAssertNil(description[kAudioAggregateDeviceClockDeviceKey])
+        XCTAssertEqual(description[kAudioAggregateDeviceTapAutoStartKey] as? Bool, false)
+    }
+
+    func testSystemBackupPreservesSilenceTonePositionsAndPauseAcrossFormatChanges() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let start = Date(timeIntervalSince1970: 2_000)
+        func date(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let writer = SystemAudioBackupWriter(file: file, startedAt: start)
+            func play(at seconds: Double, rate: Double) throws {
+                let source = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2))
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 128))
+                var offset = 0
+                while offset < Int(rate) {
+                    buffer.frameLength = AVAudioFrameCount(min(128, Int(rate) - offset))
+                    for i in 0..<Int(buffer.frameLength) {
+                        let tone = Float(sin(2 * .pi * 997 * Double(offset + i) / rate)) * 0.3
+                        buffer.floatChannelData![0][i] = tone
+                        buffer.floatChannelData![1][i] = tone
+                    }
+                    try writer.append(buffer, capturedAt: date(seconds + Double(offset) / rate))
+                    offset += Int(buffer.frameLength)
+                }
+            }
+
+            try play(at: 1, rate: 48_000)
+            try writer.setPaused(true, at: date(3))
+            try play(at: 4, rate: 48_000)  // Queued audio while paused.
+            try writer.setPaused(false, at: date(9))
+            try writer.padSilence(through: date(9.5))
+            try play(at: 10, rate: 44_100)
+            try writer.padSilence(through: date(12))
+        }
+
+        let file = try AVAudioFile(forReading: url)
+        XCTAssertEqual(file.length, 6 * 16_000)
+        let all = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 6 * 16_000))
+        try file.read(into: all)
+        let audio = try XCTUnwrap(all.floatChannelData?[0])
+        for second in [0, 2, 3, 5] {
+            XCTAssertTrue((100..<15_900).allSatisfy { audio[second * 16_000 + $0] == 0 })
+        }
+        for second in [1, 4] {
+            // Check frequency coherence over the full tone. Padding the end of a
+            // sequence of independently resampled chunks would still fail here.
+            var real = 0.0, imaginary = 0.0
+            for i in 0..<16_000 {
+                let angle = 2 * Double.pi * 997 * Double(i) / 16_000
+                let sample = Double(audio[second * 16_000 + i])
+                real += sample * cos(angle)
+                imaginary += sample * sin(angle)
+            }
+            XCTAssertGreaterThan(2 * hypot(real, imaginary) / 16_000, 0.18)
+        }
+    }
+
+    func testSilentSystemBackupCanFinishWhilePaused() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let start = Date()
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let writer = SystemAudioBackupWriter(file: file, startedAt: start)
+            try writer.setPaused(true, at: start.addingTimeInterval(3.25))
+            try writer.padSilence(through: start.addingTimeInterval(20))
+        }
+        XCTAssertEqual(try AVAudioFile(forReading: url).length, 52_000)
+    }
+
+    func testSystemAudioCopiesPlaybackChannelsAndRejectsMismatchedInput() throws {
+        for interleaved in [true, false] {
+            let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                                     channels: 2, interleaved: interleaved))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 2))
+            buffer.frameLength = 2
+            let channels = try XCTUnwrap(buffer.floatChannelData)
+            channels[0][0] = 0.25
+            channels[0][buffer.stride] = 0.5
+            channels[1][0] = -0.25
+            channels[1][buffer.stride] = -0.5
+            let output = try XCTUnwrap(SystemAudioTapCapture.makePCMBuffer(from: buffer.audioBufferList, format: format))
+            XCTAssertEqual(output.frameLength, 2)
+            let result = try XCTUnwrap(output.floatChannelData)
+            XCTAssertEqual([result[0][0], result[0][1]], [0.25, 0.5])
+            XCTAssertEqual([result[1][0], result[1][1]], [-0.25, -0.5])
+
+            let micFormat = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+            let mic = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: micFormat, frameCapacity: 2))
+            mic.frameLength = 2
+            XCTAssertNil(SystemAudioTapCapture.makePCMBuffer(from: mic.audioBufferList, format: format))
+        }
     }
 
     func testP0P1P2MixerEchoDedupBlacklistMermaidMapReduceAndDiarization() {
