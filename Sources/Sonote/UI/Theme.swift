@@ -216,42 +216,6 @@ enum AppTheme {
     )
 }
 
-/// Horizontal row of fine rounded dots that gently animate with real-time audio amplitude.
-struct DoubaoDottedWaveformView: View {
-    let level: Float
-    let isActive: Bool
-    let isPaused: Bool
-
-    @ObservedObject private var theme = ThemeManager.shared
-    @State private var history: [Float] = Array(repeating: 0.0, count: 52)
-    private let dotCount = 52
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(0..<dotCount, id: \.self) { index in
-                let sample = history[index]
-                let activeHeight: CGFloat = isActive && !isPaused
-                    ? max(3.5, min(22, 3.5 + CGFloat(sample) * 20.0))
-                    : 3.5
-                Capsule()
-                    .fill(sample > 0.08 && isActive && !isPaused
-                          ? AppTheme.accentColor(for: theme.accent).opacity(0.70)
-                          : AppTheme.waveformInactive)
-                    .frame(width: 2.5, height: activeHeight)
-                    .animation(.easeOut(duration: 0.12), value: sample)
-            }
-        }
-        .frame(height: 24)
-        .onChange(of: level) { _, newVal in
-            var next = history
-            next.removeFirst()
-            let jitter = newVal > 0.02 ? Float.random(in: 0.82...1.18) : 1.0
-            next.append(min(1.0, newVal * jitter))
-            history = next
-        }
-    }
-}
-
 /// Subtle airy light-ray wash in the top-right corner, automatically adapting to Light & Dark themes
 /// and tinted subtly by the user's selected Accent Theme.
 struct DoubaoSoftLightBackdrop: View {
@@ -304,23 +268,32 @@ struct RecordingPulseDot: View {
     let isActive: Bool
     let isPaused: Bool
     @ObservedObject private var theme = ThemeManager.shared
-    @State private var pulse = false
 
     var body: some View {
         let brand = AppTheme.accentColor(for: theme.accent)
-        ZStack {
-            if isActive && !isPaused {
-                Circle()
-                    .fill(brand.opacity(0.28))
-                    .frame(width: 12, height: 12)
-                    .scaleEffect(pulse ? 1.4 : 0.85)
-                    .opacity(pulse ? 0.15 : 0.8)
-                    .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulse)
+        let running = isActive && !isPaused
+        let coreColor = isPaused ? AppTheme.warningAmber : (isActive ? brand : AppTheme.textMuted)
+
+        TimelineView(.animation(paused: !running)) { timeline in
+            Canvas(opaque: false, rendersAsynchronously: false) { context, size in
+                let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+                if running {
+                    let t = timeline.date.timeIntervalSinceReferenceDate
+                    let phase = 0.5 - 0.5 * cos(t * .pi) // smooth 2.0s breathing cycle
+                    let haloDiameter = 10.2 + 6.6 * phase
+                    let haloOpacity = 0.28 * (0.8 - 0.65 * phase)
+                    let haloRect = CGRect(
+                        x: center.x - haloDiameter * 0.5,
+                        y: center.y - haloDiameter * 0.5,
+                        width: haloDiameter,
+                        height: haloDiameter
+                    )
+                    context.fill(Path(ellipseIn: haloRect), with: .color(brand.opacity(haloOpacity)))
+                }
+                let coreRect = CGRect(x: center.x - 3.5, y: center.y - 3.5, width: 7, height: 7)
+                context.fill(Path(ellipseIn: coreRect), with: .color(coreColor))
             }
-            Circle()
-                .fill(isPaused ? AppTheme.warningAmber : (isActive ? brand : AppTheme.textMuted))
-                .frame(width: 7, height: 7)
         }
-        .onAppear { pulse = true }
+        .frame(width: 17, height: 17)
     }
 }

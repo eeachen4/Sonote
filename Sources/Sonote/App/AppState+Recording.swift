@@ -58,6 +58,7 @@ extension AppState {
         activeRecordingMeetingID = session.id
         isPaused = false
         audioMeters.reset()
+        recordingTimer.reset()
         store.saveMeetingAsync(session)
         detector.markRecordingStarted(for: detectedApp)
 
@@ -152,8 +153,13 @@ extension AppState {
         audioManager.setPaused(isPaused, at: now)
         if isPaused {
             recordingClock.pause(at: now)
+            let pausedElapsed = recordingClock.elapsed(at: now)
+            recordingTimer.update(elapsed: pausedElapsed)
             audioMeters.reset()
-            updateMeeting(id: activeID) { $0.status = .paused }
+            updateMeeting(id: activeID) {
+                $0.duration = pausedElapsed
+                $0.status = .paused
+            }
         } else {
             recordingClock.resume(at: now)
             updateMeeting(id: activeID) { $0.status = .recording }
@@ -202,6 +208,7 @@ extension AppState {
         systemAudioActive = false
         micAudioActive = false
         audioMeters.reset()
+        recordingTimer.reset()
         isPaused = false
         activeRecordingMeetingID = nil
         detector.resetAfterRecordingStopped()
@@ -351,15 +358,23 @@ extension AppState {
     func startTimers() {
         stopTimers()
 
-        durationTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        var lastProcessedSecond = recordingTimer.elapsedSeconds
+        let clockTimer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self,
                       let activeID = self.activeRecordingMeetingID,
                       !self.isPaused else { return }
                 let elapsed = self.recordingClock.elapsed()
-                // Crash-safe checkpoint every 30s so duration & segments are safely flushed even during silence
-                let isCheckpoint = Int(elapsed) > 0 && Int(elapsed) % 30 == 0
-                self.updateMeeting(id: activeID, persist: isCheckpoint) { $0.duration = elapsed }
+                let wholeSecond = max(0, Int(elapsed))
+                self.recordingTimer.update(elapsed: elapsed)
+
+                guard wholeSecond != lastProcessedSecond else { return }
+                lastProcessedSecond = wholeSecond
+
+                // Crash-safe checkpoint every 30s without mutating `@Published meetings` every second
+                if wholeSecond > 0 && wholeSecond % 30 == 0 {
+                    self.updateMeeting(id: activeID, persist: true) { $0.duration = elapsed }
+                }
 
                 // Live silence / muted-mic guard: warn gently after 20s of zero audio signal
                 if self.systemAudioActive || self.micAudioActive {
@@ -384,13 +399,20 @@ extension AppState {
                 }
             }
         }
+        clockTimer.tolerance = 0.02
+        // Run in `.common` mode so dragging the floating capsule or opening menus never stalls the timer
+        RunLoop.main.add(clockTimer, forMode: .common)
+        durationTimer = clockTimer
 
         let interval = max(15, TimeInterval(settings.liveSummaryIntervalSeconds))
-        liveSummaryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let summaryTimer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.triggerLiveMinutesIfNeeded()
             }
         }
+        summaryTimer.tolerance = 1.0
+        RunLoop.main.add(summaryTimer, forMode: .common)
+        liveSummaryTimer = summaryTimer
     }
 
     func stopTimers() {

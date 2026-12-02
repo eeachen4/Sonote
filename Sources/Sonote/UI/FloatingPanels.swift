@@ -332,7 +332,7 @@ struct LiveCapsuleView: View {
             HStack(spacing: 8) {
                 RecordingPulseDot(isActive: appState.isRecording, isPaused: appState.isPaused)
 
-                Text(appState.activeRecordingMeeting?.formattedDuration ?? "00:00")
+                LiveDurationText(timer: appState.recordingTimer)
                     .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(AppTheme.textPrimary)
 
@@ -446,7 +446,6 @@ struct LiveCapsuleView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(AppTheme.subtleBorder, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.15), radius: 16, x: 0, y: 6)
         .tint(AppTheme.brandPrimary)
         .preferredColorScheme(theme.preferredColorScheme)
     }
@@ -475,37 +474,6 @@ struct LiveCapsuleView: View {
             return "\(prefix): \(lastSeg.text)"
         }
         return L("正在识别说话人和讨论内容...", "Listening for speakers and discussion...")
-    }
-}
-
-struct MiniDottedWaveformView: View {
-    let level: Float
-    let isActive: Bool
-    let isPaused: Bool
-
-    @State private var samples: [Float] = Array(repeating: 0, count: 16)
-
-    var body: some View {
-        HStack(spacing: 2.5) {
-            ForEach(0..<samples.count, id: \.self) { i in
-                let v = samples[i]
-                let h: CGFloat = isActive && !isPaused ? max(3, min(14, 3 + CGFloat(v) * 13)) : 3
-                Capsule()
-                    .fill(v > 0.06 && isActive && !isPaused
-                          ? AppTheme.brandPrimary.opacity(0.75)
-                          : AppTheme.waveformInactive)
-                    .frame(width: 2, height: h)
-                    .animation(.easeOut(duration: 0.1), value: v)
-            }
-        }
-        .frame(height: 15)
-        .onChange(of: level) { _, newVal in
-            var next = samples
-            next.removeFirst()
-            let jitter = newVal > 0.02 ? Float.random(in: 0.82...1.18) : 1.0
-            next.append(min(1.0, newVal * jitter))
-            samples = next
-        }
     }
 }
 

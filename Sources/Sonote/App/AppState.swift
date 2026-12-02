@@ -123,11 +123,12 @@ public final class AppState: ObservableObject {
     @Published public var voiceprints: [VoiceprintProfile] = []
     private var hydratedMeetingIDs: Set<UUID> = []
 
-    // Live audio capture status (high-frequency meters isolated in `audioMeters` to avoid AppState invalidation)
+    // Live audio capture status (high-frequency meters & 1s timer isolated to avoid AppState invalidation)
     @Published public var isPaused: Bool = false
     @Published public var systemAudioActive: Bool = false
     @Published public var micAudioActive: Bool = false
     public let audioMeters = AudioMeterState()
+    public let recordingTimer = RecordingTimerState()
 
     // Live volatile streaming transcription
     @Published public var volatileRemoteText: String = ""
@@ -308,8 +309,8 @@ public final class AppState: ObservableObject {
     }
 
     public var menuBarTimerLabel: String? {
-        guard settings.showMenuBarTimer, let meeting = activeRecordingMeeting else { return nil }
-        return meeting.formattedDuration
+        guard settings.showMenuBarTimer, activeRecordingMeetingID != nil else { return nil }
+        return recordingTimer.formattedDuration
     }
 
     // MARK: - Setup & Detection
@@ -482,7 +483,7 @@ public final class AppState: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         updateMeeting(id: meetingID) { m in
-            let prefix = m.status == .recording ? "[\(m.formattedDuration)] " : ""
+            let prefix = m.status == .recording ? "[\(recordingTimer.formattedDuration)] " : ""
             if m.manualNotes.isEmpty {
                 m.manualNotes = "\(prefix)\(trimmed)"
             } else {

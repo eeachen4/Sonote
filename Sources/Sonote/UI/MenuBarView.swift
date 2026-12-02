@@ -51,9 +51,9 @@ struct MenuBarView: View {
                     .foregroundStyle(AppTheme.textSecondary)
             }
 
-            if let active = appState.activeRecordingMeeting {
+            if appState.activeRecordingMeetingID != nil {
                 HStack(spacing: 10) {
-                    Text(active.formattedDuration)
+                    LiveDurationText(timer: appState.recordingTimer)
                         .font(.system(size: 14, weight: .medium, design: .monospaced))
                         .foregroundStyle(AppTheme.textPrimary)
                     Spacer()

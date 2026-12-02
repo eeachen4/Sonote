@@ -683,7 +683,7 @@ struct MainWindowView: View {
                 Text(L("正在记录「\(active.title)」", "Recording \"\(active.title)\""))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(AppTheme.textPrimary)
-                Text(active.formattedDuration)
+                LiveDurationText(timer: appState.recordingTimer)
                     .font(.system(size: 12.5, design: .monospaced))
                     .foregroundStyle(AppTheme.brandPrimary)
                 Spacer()

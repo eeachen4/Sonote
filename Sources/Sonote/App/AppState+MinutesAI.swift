@@ -29,16 +29,23 @@ extension AppState {
                 deltaSegments = nil
             }
 
+            // Only stream preview text for final post-meeting summaries (throttled to ~10 Hz);
+            // live in-meeting summaries never render `aiStreamingPreview`, so skipping per-token
+            // `@MainActor` updates keeps the floating capsule waveform and timer silky smooth.
+            let previewThrottler = isFinal ? StreamingPreviewThrottler { [weak self] chunk in
+                self?.aiStreamingPreview += chunk
+            } : nil
+
             let (generated, usage) = try await gptClient.generateMinutesWithUsage(
                 for: meeting,
                 settings: settings,
                 isFinal: isFinal,
-                deltaSegmentsOnly: deltaSegments
-            ) { [weak self] delta in
-                Task { @MainActor [weak self] in
-                    self?.aiStreamingPreview += delta
+                deltaSegmentsOnly: deltaSegments,
+                onStreamDelta: previewThrottler.map { throttler in
+                    { delta in throttler.append(delta) }
                 }
-            }
+            )
+            previewThrottler?.flushNow()
 
             let charCount = meeting.segments.reduce(0) { $0 + $1.text.count }
             lastSummarizedCharCount = charCount
@@ -162,5 +169,47 @@ extension AppState {
         activeAskAITask?.cancel()
         activeAskAITask = nil
         isAskingAI = false
+    }
+}
+
+/// Coalesces high-frequency LLM streaming deltas (~30-80 Hz) into ~10 Hz MainActor flushes.
+private final class StreamingPreviewThrottler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = ""
+    private var isScheduled = false
+    private let onFlush: @MainActor (String) -> Void
+
+    init(onFlush: @escaping @MainActor (String) -> Void) {
+        self.onFlush = onFlush
+    }
+
+    func append(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        var shouldSchedule = false
+        lock.lock()
+        buffer += delta
+        if !isScheduled {
+            isScheduled = true
+            shouldSchedule = true
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.flushNow()
+            }
+        }
+    }
+
+    func flushNow() {
+        lock.lock()
+        let chunk = buffer
+        buffer = ""
+        isScheduled = false
+        lock.unlock()
+        guard !chunk.isEmpty else { return }
+        Task { @MainActor in
+            onFlush(chunk)
+        }
     }
 }

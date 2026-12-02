@@ -183,13 +183,7 @@ struct SonoteApp: App {
                 .tint(AppTheme.brandPrimary)
                 .preferredColorScheme(theme.preferredColorScheme)
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: appState.isRecording ? "waveform.circle.fill" : "waveform")
-                if let timer = appState.menuBarTimerLabel {
-                    Text(timer)
-                        .monospacedDigit()
-                }
-            }
+            MenuBarStatusLabel(appState: appState, timer: appState.recordingTimer)
         }
         .menuBarExtraStyle(.window)
 
@@ -200,5 +194,20 @@ struct SonoteApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
+    }
+}
+
+private struct MenuBarStatusLabel: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var timer: RecordingTimerState
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: appState.isRecording ? "waveform.circle.fill" : "waveform")
+            if appState.settings.showMenuBarTimer && appState.activeRecordingMeetingID != nil {
+                Text(timer.formattedDuration)
+                    .monospacedDigit()
+            }
+        }
     }
 }

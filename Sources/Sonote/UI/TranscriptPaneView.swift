@@ -289,7 +289,7 @@ struct TranscriptPaneView: View {
 
                 HStack {
                     // Elapsed Timer
-                    Text(meeting.formattedDuration)
+                    LiveDurationText(timer: appState.recordingTimer)
                         .font(.system(size: 14, weight: .regular, design: .monospaced))
                         .foregroundStyle(AppTheme.textPrimary)
                         .frame(width: 68, alignment: .leading)

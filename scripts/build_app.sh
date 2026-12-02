@@ -61,8 +61,8 @@ fi
 
 SIGN_ID="${SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
-  # Prefer a local persistent signing certificate (if available) so macOS TCC permissions survive rebuilds
-  DETECTED_ID=$(security find-identity -v -p codesigning 2>/dev/null | grep -E "Apple Development|Sonote" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+  # Prefer a local persistent signing certificate SHA-1 hash (avoids ambiguity when multiple certs share a name)
+  DETECTED_ID=$(security find-identity -v -p codesigning 2>/dev/null | grep -E "Apple Development|Sonote" | head -n 1 | awk '{print $2}' || true)
   if [[ -n "$DETECTED_ID" ]]; then
     SIGN_ID="$DETECTED_ID"
   else
