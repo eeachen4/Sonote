@@ -70,12 +70,7 @@ public final class MicrophoneCapture: @unchecked Sendable {
                     guard generation == request.generation else { throw CancellationError() }
                     guard !isRunning else { return }
                     isPaused.store(false, ordering: .relaxed)
-                    do {
-                        try installTapAndStartLocked()
-                    } catch {
-                        releaseEngineLocked()
-                        throw error
-                    }
+                    try installTapAndStartLocked()
                     isRunning = true
                 }
                 return
@@ -115,21 +110,26 @@ public final class MicrophoneCapture: @unchecked Sendable {
         // A reused input node can retain the previous route's client sample rate.
         let engine = AVAudioEngine()
         self.engine = engine
-        defer { observeConfigurationChangesLocked(for: engine) }
 
-        let inputNode = engine.inputNode
-        let hardwareFormat = inputNode.inputFormat(forBus: 0)
-        guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
-            throw MicrophoneCaptureError.invalidInputFormat
-        }
+        do {
+            let inputNode = engine.inputNode
+            let hardwareFormat = inputNode.inputFormat(forBus: 0)
+            guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
+                throw MicrophoneCaptureError.invalidInputFormat
+            }
 
-        tapInstalled = SonoteInstallMicrophoneTap(inputNode) { [weak self] buffer, _ in
-            guard let self, !self.isPaused.load(ordering: .relaxed) else { return }
-            let rms = WAVEncoder.computeRMS(buffer: buffer)
-            self.onAudioBuffer?(buffer, rms)
+            tapInstalled = SonoteInstallMicrophoneTap(inputNode) { [weak self] buffer, _ in
+                guard let self, !self.isPaused.load(ordering: .relaxed) else { return }
+                let rms = WAVEncoder.computeRMS(buffer: buffer)
+                self.onAudioBuffer?(buffer, rms)
+            }
+            guard tapInstalled else { throw MicrophoneCaptureError.invalidInputFormat }
+            try engine.start()
+            observeConfigurationChangesLocked(for: engine)
+        } catch {
+            releaseEngineLocked()
+            throw error
         }
-        guard tapInstalled else { throw MicrophoneCaptureError.invalidInputFormat }
-        try engine.start()
     }
 
     private func observeConfigurationChangesLocked(for engine: AVAudioEngine) {

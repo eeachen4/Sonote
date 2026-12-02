@@ -32,9 +32,10 @@ extension AppState {
             // Only stream preview text for final post-meeting summaries (throttled to ~10 Hz);
             // live in-meeting summaries never render `aiStreamingPreview`, so skipping per-token
             // `@MainActor` updates keeps the floating capsule waveform and timer silky smooth.
-            let previewThrottler = isFinal ? StreamingPreviewThrottler { [weak self] chunk in
+            let previewThrottler = isFinal ? StreamingPreviewThrottler(interval: 0.1) { [weak self] chunk in
                 self?.aiStreamingPreview += chunk
             } : nil
+            defer { previewThrottler?.invalidate() }
 
             let (generated, usage) = try await gptClient.generateMinutesWithUsage(
                 for: meeting,
@@ -45,7 +46,7 @@ extension AppState {
                     { delta in throttler.append(delta) }
                 }
             )
-            previewThrottler?.flushNow()
+            previewThrottler?.invalidate()
 
             let charCount = meeting.segments.reduce(0) { $0 + $1.text.count }
             lastSummarizedCharCount = charCount
@@ -107,21 +108,24 @@ extension AppState {
         isAskingAI = true
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            let answerThrottler = StreamingPreviewThrottler(interval: 0.065) { [weak self] chunk in
+                guard let self, self.isAskingAI else { return }
+                self.updateMeeting(id: meetingID, persist: false) { m in
+                    if let idx = m.chatHistory.firstIndex(where: { $0.id == assistantMsgID }) {
+                        m.chatHistory[idx].content += chunk
+                    }
+                }
+            }
+            defer { answerThrottler.invalidate() }
             do {
                 let (reply, usage) = try await self.gptClient.askAboutMeetingWithUsage(
                     meeting: meeting,
                     question: trimmed,
                     settings: self.settings
-                ) { [weak self] delta in
-                    Task { @MainActor [weak self] in
-                        guard !Task.isCancelled else { return }
-                        self?.updateMeeting(id: meetingID, persist: false) { m in
-                            if let idx = m.chatHistory.firstIndex(where: { $0.id == assistantMsgID }) {
-                                m.chatHistory[idx].content += delta
-                            }
-                        }
-                    }
+                ) { delta in
+                    answerThrottler.append(delta)
                 }
+                answerThrottler.invalidate()
                 if Task.isCancelled {
                     self.persistCancelledAskAI(meetingID: meetingID, assistantMsgID: assistantMsgID)
                 } else {
@@ -172,14 +176,17 @@ extension AppState {
     }
 }
 
-/// Coalesces high-frequency LLM streaming deltas (~30-80 Hz) into ~10 Hz MainActor flushes.
+/// Coalesces high-frequency LLM streaming deltas (~30-80 Hz) into smooth MainActor flushes.
 private final class StreamingPreviewThrottler: @unchecked Sendable {
     private let lock = NSLock()
+    private let interval: TimeInterval
     private var buffer = ""
     private var isScheduled = false
+    private var isInvalidated = false
     private let onFlush: @MainActor (String) -> Void
 
-    init(onFlush: @escaping @MainActor (String) -> Void) {
+    init(interval: TimeInterval = 0.1, onFlush: @escaping @MainActor (String) -> Void) {
+        self.interval = interval
         self.onFlush = onFlush
     }
 
@@ -187,29 +194,40 @@ private final class StreamingPreviewThrottler: @unchecked Sendable {
         guard !delta.isEmpty else { return }
         var shouldSchedule = false
         lock.lock()
-        buffer += delta
-        if !isScheduled {
-            isScheduled = true
-            shouldSchedule = true
+        if !isInvalidated {
+            buffer += delta
+            if !isScheduled {
+                isScheduled = true
+                shouldSchedule = true
+            }
         }
         lock.unlock()
 
         if shouldSchedule {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.flushNow()
+            DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.flushOnMain()
+                }
             }
         }
     }
 
-    func flushNow() {
+    func invalidate() {
         lock.lock()
-        let chunk = buffer
+        isInvalidated = true
+        buffer = ""
+        isScheduled = false
+        lock.unlock()
+    }
+
+    @MainActor
+    private func flushOnMain() {
+        lock.lock()
+        let chunk = isInvalidated ? "" : buffer
         buffer = ""
         isScheduled = false
         lock.unlock()
         guard !chunk.isEmpty else { return }
-        Task { @MainActor in
-            onFlush(chunk)
-        }
+        onFlush(chunk)
     }
 }

@@ -156,7 +156,7 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
         if mode.capturesMic {
             micCapture.onAudioBuffer = { [weak self] buffer, level in
                 self?.onMicBuffer?(buffer, level)
-                guard let self, let copied = Self.copyPCMBuffer(buffer) else { return }
+                guard let self, backupURL != nil, let copied = Self.copyPCMBuffer(buffer) else { return }
                 self.backupQueue.async { [weak self] in
                     guard let self, self.backupAudioFile != nil else { return }
                     let mono = WAVEncoder.extractMono16kSamples(from: copied)
@@ -175,6 +175,16 @@ public final class DualAudioCaptureManager: @unchecked Sendable {
         }
 
         backupQueue.sync {
+            if !systemActive && !micActive {
+                let orphanedPath = backupFilePath
+                systemBackup = nil
+                backupAudioFile = nil
+                backupFilePath = nil
+                if let orphanedPath {
+                    try? FileManager.default.removeItem(atPath: orphanedPath)
+                }
+                return
+            }
             mixer.configure(systemActive: systemActive, micActive: micActive)
             if systemActive && micActive {
                 // The tap may already have captured audio while mic permission was pending.

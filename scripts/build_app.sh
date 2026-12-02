@@ -61,8 +61,8 @@ fi
 
 SIGN_ID="${SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
-  # Prefer a local persistent signing certificate SHA-1 hash (avoids ambiguity when multiple certs share a name)
-  DETECTED_ID=$(security find-identity -v -p codesigning 2>/dev/null | grep -E "Apple Development|Sonote" | head -n 1 | awk '{print $2}' || true)
+  # Prefer a local persistent, non-revoked signing certificate SHA-1 hash
+  DETECTED_ID=$(security find-identity -v -p codesigning 2>/dev/null | grep -E "Apple Development|Sonote" | grep -v "CSSMERR_" | head -n 1 | awk '{print $2}' || true)
   if [[ -n "$DETECTED_ID" ]]; then
     SIGN_ID="$DETECTED_ID"
   else
