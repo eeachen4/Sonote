@@ -1,6 +1,6 @@
 cask "sonote" do
-  version "1.9.0"
-  sha256 "30624fa21580efeb3a73f30b35b0168a024d1ea1004fde92d0b29d86079ee575"
+  version "1.9.1"
+  sha256 "570e1ec7c04a68a51ca0625eb0199d5f87557a9392a71b78486fbbdc9368225a"
 
   url "https://github.com/eeachen4/Sonote/releases/download/v#{version}/Sonote-#{version}-arm64.dmg"
   name "Sonote"

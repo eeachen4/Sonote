@@ -2,6 +2,20 @@
 
 All notable changes to **Sonote（声记）** are documented in this file.
 
+## [1.9.1] - 2026-12-02
+
+### Fixed
+- **Bluetooth Duplex Headset Capture & System-Only Recording Timeline (`adecfbe`)**:
+  - Uses the active microphone hardware format when starting or reconnecting, wraps `installTapOnBus` via Objective-C (`SonoteAudioSupport`) so macOS 15/26 AVFAudio exceptions never crash on device changes, and guarantees `AVAudioEngine` & observer cleanup on reconnect failures.
+  - Captures system playback through a tap-only CoreAudio aggregate so duplex headsets keep remote audio isolated on the system track without mic loopback.
+  - Adds `SystemAudioBackupWriter` to write system-only backups against capture timestamps with continuous resampling, silence padding, and pause exclusion so playback aligns accurately with the meeting clock.
+  - Cleans up empty 0-byte `.m4a` backup files if both audio sources fail to start, and skips unnecessary microphone PCM copies when audio backup is disabled.
+- **Floating Recording Capsule Animation & Timer Smoothness (`1cb644b`, `5469f8f`)**:
+  - Eliminates per-token `@MainActor` `aiStreamingPreview` floods during live in-meeting summarization and throttles both final summary streaming (~10 Hz) and Ask AI streaming (~15 Hz) with deterministic invalidation on completion/cancellation.
+  - Isolates the 1-second live recording clock into `RecordingTimerState` driven on `RunLoop.main (.common)` at `0.25s` cadence (`tolerance: 0.02s`), preventing drag freezes, skipped seconds, and every-second `@Published meetings` array copies.
+  - Replaces SwiftUI `ForEach` implicit waveform animations and `RecordingPulseDot` with display-synced 60/120 Hz `TimelineView + Canvas` rendering reading lock-protected `AudioMeterState` directly, and removes the redundant offscreen shadow on `LiveCapsuleView`.
+- **Local Build Signing Resilience**: `scripts/build_app.sh` now resolves signing identities by SHA-1 hash and filters out revoked/expired certificates (`CSSMERR_`).
+
 ## [1.9.0] - 2026-11-28
 
 ### Added
